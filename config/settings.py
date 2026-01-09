@@ -1,13 +1,14 @@
 import os
+from dotenv import load_dotenv
 from typing import Optional
 
-
+load_dotenv()
 class Settings:
     
     # RTSP Configuration
     RTSP_URL: str = os.getenv(
         "RTSP_URL",
-        "rtsp://admin:Lmbhd2015@192.168.0.25:554/live"
+        str(os.getenv("RTSP_URL"))
     )
 
     # Recording Configuration
