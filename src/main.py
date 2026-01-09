@@ -10,6 +10,7 @@ sys.path.insert(0, str(project_root))
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtCore import Qt
 from src.gui.main_window import MainWindow
+from src.utils.icons import load_app_icon
 
 # Configure logging
 logging.basicConfig(
@@ -30,9 +31,14 @@ def main():
     QCoreApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     
     # Create Qt application
-    app = QApplication(sys.argv)
+    app = QApplication(sys.argv + ['-platform', 'windows:darkmode=2'])
     app.setApplicationName("Security Camera System")
     app.setOrganizationName("SecuritySystem")
+    
+    # Set application icon
+    app_icon = load_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
     
     # Create and show main window
     window = MainWindow()
