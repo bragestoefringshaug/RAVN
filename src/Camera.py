@@ -15,12 +15,6 @@ class CameraCapture:
     """Handles camera capture with proper resource management."""
     
     def __init__(self, rtsp_url: Optional[str] = None):
-        """
-        Initialize camera capture.
-        
-        Args:
-            rtsp_url: RTSP URL for camera. If None, uses Settings.RTSP_URL
-        """
         self.rtsp_url = rtsp_url or Settings.get_rtsp_url()
         self.cap: Optional[cv2.VideoCapture] = None
         self.is_connected = False
@@ -39,29 +33,16 @@ class CameraCapture:
         return False
     
     def start(self) -> bool:
-        """
-        Start camera capture.
-        
-        Returns:
-            True if connection successful, False otherwise
-        """
         if self.cap is not None:
             logger.warning("Camera already started")
             return self.is_connected
         
         try:
             self.cap = cv2.VideoCapture(self.rtsp_url)
-            
-            # Note: CAP_PROP_TIMEOUT is not available in standard OpenCV
-            # Connection timeout is handled by the read() method behavior
-            
-            # Set frame dimensions if specified
             if Settings.FRAME_WIDTH:
                 self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, Settings.FRAME_WIDTH)
             if Settings.FRAME_HEIGHT:
                 self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, Settings.FRAME_HEIGHT)
-            
-            # Test connection by reading a frame
             ret, frame = self.cap.read()
             if ret and frame is not None:
                 self.is_connected = True
@@ -88,12 +69,6 @@ class CameraCapture:
         logger.info("Camera stopped")
     
     def read_frame(self) -> Tuple[bool, Optional[np.ndarray]]:
-        """
-        Read a frame from the camera.
-        
-        Returns:
-            Tuple of (success, frame). Frame is None if read failed.
-        """
         if not self.is_connected or self.cap is None:
             return False, None
         
@@ -103,7 +78,6 @@ class CameraCapture:
                 self.current_frame = frame
                 return True, frame
             else:
-                # Connection may have been lost
                 self.is_connected = False
                 logger.warning("Failed to read frame, connection may be lost")
                 return False, None
@@ -129,12 +103,6 @@ class RecordingService:
     """Handles video recording functionality."""
     
     def __init__(self, output_dir: Optional[str] = None):
-        """
-        Initialize recording service.
-        
-        Args:
-            output_dir: Directory to save recordings. If None, uses Settings.RECORDINGS_DIR
-        """
         self.output_dir = output_dir or Settings.get_recordings_dir()
         self.writer: Optional[cv2.VideoWriter] = None
         self.is_recording = False
@@ -145,22 +113,11 @@ class RecordingService:
         self.frame_height: Optional[int] = None
     
     def start_recording(self, frame_width: int, frame_height: int) -> bool:
-        """
-        Start recording video.
-        
-        Args:
-            frame_width: Width of frames to record
-            frame_height: Height of frames to record
-            
-        Returns:
-            True if recording started successfully, False otherwise
-        """
         if self.is_recording:
             logger.warning("Recording already in progress")
             return True
         
         try:
-            # Generate filename with timestamp
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             self.current_filename = os.path.join(
                 self.output_dir,
@@ -170,8 +127,6 @@ class RecordingService:
             self.frame_width = frame_width
             self.frame_height = frame_height
             
-            # Use H.264 codec (XVID for compatibility, or use 'avc1' if available)
-            # Try different codecs for compatibility
             codec_options = ['mp4v', 'XVID', 'avc1', 'H264']
             fourcc = None
             
@@ -206,12 +161,6 @@ class RecordingService:
             return False
     
     def stop_recording(self) -> Optional[str]:
-        """
-        Stop recording video.
-        
-        Returns:
-            Filename of the recorded video, or None if no recording was active
-        """
         if not self.is_recording:
             return None
         
@@ -226,20 +175,10 @@ class RecordingService:
         return filename
     
     def write_frame(self, frame) -> bool:
-        """
-        Write a frame to the current recording.
-        
-        Args:
-            frame: Frame to write (numpy array)
-            
-        Returns:
-            True if frame written successfully, False otherwise
-        """
         if not self.is_recording or self.writer is None:
             return False
         
         try:
-            # Ensure frame matches recording dimensions
             if frame.shape[1] != self.frame_width or frame.shape[0] != self.frame_height:
                 frame = cv2.resize(frame, (self.frame_width, self.frame_height))
             
