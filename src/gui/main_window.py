@@ -1,20 +1,25 @@
 """Main GUI window for security camera system."""
 import cv2
 import logging
+import os
+import platform
+import subprocess
 from typing import Optional
+from pathlib import Path
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QStatusBar, QMenuBar, QMenu, QMessageBox, QGridLayout
+    QPushButton, QStatusBar, QMenuBar, QMenu, QMessageBox, QGridLayout, QDialog
 )
 from PyQt5.QtCore import QThread, pyqtSignal, QTimer, Qt
 from PyQt5.QtGui import QImage, QPixmap, QPainter
 import numpy as np
-from pathlib import Path
 
 from src.Camera import CameraCapture, RecordingService
 from src.ptz import PTZController
 from src.gui.ptz_window import PTZWindow
+from src.gui.add_face_dialog import AddFaceDialog
 from config.settings import Settings
+from src.face_recognition import FaceRecognitionWorker, FaceDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -218,8 +223,16 @@ class MainWindow(QMainWindow):
         from config.settings import Settings
         self.display_rotation: int = Settings.get_display_rotation()
         
+        # Face recognition components
+        self.face_database: Optional[FaceDatabase] = None
+        self.face_recognition_worker: Optional[FaceRecognitionWorker] = None
+        self.face_recognition_enabled: bool = Settings.get_face_recognition_enabled()
+        self.current_frame: Optional[np.ndarray] = None
+        self.detected_faces: list = []
+        
         self.init_ui()
         self.setup_logging()
+        self.init_face_recognition()
     
     def init_ui(self):
         self.setWindowTitle("Security Camera System")
@@ -257,11 +270,6 @@ class MainWindow(QMainWindow):
         self.connect_btn = QPushButton("Connect Camera")
         self.connect_btn.clicked.connect(self.toggle_camera)
         control_layout.addWidget(self.connect_btn)
-        
-        self.record_btn = QPushButton("Start Recording")
-        self.record_btn.clicked.connect(self.toggle_recording)
-        self.record_btn.setEnabled(False)
-        control_layout.addWidget(self.record_btn)
         
         self.ptz_btn = QPushButton("PTZ Controls")
         self.ptz_btn.clicked.connect(self.toggle_ptz_window)
@@ -371,6 +379,25 @@ class MainWindow(QMainWindow):
     def create_menu_bar(self):
         menubar = self.menuBar()
         
+        # Recording menu
+        recording_menu = menubar.addMenu("Recording")
+        self.start_recording_action = recording_menu.addAction("Start Recording", self.start_recording)
+        self.start_recording_action.setEnabled(False)
+        self.stop_recording_action = recording_menu.addAction("Stop Recording", self.stop_recording)
+        self.stop_recording_action.setEnabled(False)
+        recording_menu.addSeparator()
+        recording_menu.addAction("Show Recordings", self.show_recordings_folder)
+        
+        # Face Recognition menu
+        face_recognition_menu = menubar.addMenu("Face Recognition")
+        self.enable_face_recognition_action = face_recognition_menu.addAction("Enable Face Recognition", self.enable_face_recognition)
+        self.enable_face_recognition_action.setCheckable(True)
+        self.enable_face_recognition_action.setEnabled(False)
+        face_recognition_menu.addSeparator()
+        self.add_face_action = face_recognition_menu.addAction("Add Face to Database", self.show_add_face_dialog)
+        self.add_face_action.setEnabled(False)
+        
+        # Settings menu
         settings_menu = menubar.addMenu("Settings")
         settings_menu.addAction("Camera Settings...")
         
@@ -387,6 +414,145 @@ class MainWindow(QMainWindow):
             level=logging.INFO,
             format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
         )
+    
+    def init_face_recognition(self):
+        """Initialize face recognition components."""
+        try:
+            database_path = Settings.get_face_recognition_database_path()
+            self.face_database = FaceDatabase(database_path)
+            
+            if self.face_recognition_enabled:
+                self.start_face_recognition_worker()
+                self.enable_face_recognition_action.setChecked(True)
+            else:
+                self.enable_face_recognition_action.setChecked(False)
+            
+            logger.info("Face recognition initialized")
+        except Exception as e:
+            logger.error(f"Error initializing face recognition: {e}")
+            self.face_recognition_enabled = False
+    
+    def start_face_recognition_worker(self):
+        """Start the face recognition worker thread."""
+        if self.face_recognition_worker is not None and self.face_recognition_worker.isRunning():
+            return
+        
+        if self.face_database is None:
+            logger.error("Face database not initialized")
+            return
+        
+        try:
+            self.face_recognition_worker = FaceRecognitionWorker(
+                face_database=self.face_database,
+                confidence_threshold=Settings.get_face_recognition_confidence_threshold(),
+                detection_confidence=Settings.get_face_recognition_detection_confidence(),
+                use_gpu=Settings.get_face_recognition_use_gpu(),
+                frame_skip=Settings.get_face_recognition_frame_skip()
+            )
+            self.face_recognition_worker.faces_detected.connect(self.on_faces_detected)
+            self.face_recognition_worker.start()
+            logger.info("Face recognition worker started")
+        except Exception as e:
+            logger.error(f"Error starting face recognition worker: {e}")
+    
+    def stop_face_recognition_worker(self):
+        """Stop the face recognition worker thread."""
+        if self.face_recognition_worker is not None:
+            self.face_recognition_worker.stop()
+            self.face_recognition_worker = None
+            logger.info("Face recognition worker stopped")
+    
+    def enable_face_recognition(self):
+        """Enable or disable face recognition based on menu action state."""
+        if not self.camera_thread or not self.camera_thread.isRunning():
+            self.enable_face_recognition_action.setChecked(False)
+            QMessageBox.warning(
+                self,
+                "Face Recognition",
+                "Please connect to camera first before enabling face recognition."
+            )
+            return
+        
+        self.face_recognition_enabled = self.enable_face_recognition_action.isChecked()
+        
+        if self.face_recognition_enabled:
+            self.start_face_recognition_worker()
+            self.statusBar().showMessage("Face recognition enabled")
+        else:
+            self.stop_face_recognition_worker()
+            self.detected_faces = []
+            self.statusBar().showMessage("Face recognition disabled")
+            # Redraw frame without face overlays
+            if self.current_frame is not None:
+                self.draw_frame_with_faces(self.current_frame, [])
+    
+    def on_faces_detected(self, faces: list):
+        """Handle face detection results from worker thread."""
+        self.detected_faces = faces
+        # Redraw current frame with face overlays
+        if self.current_frame is not None:
+            self.draw_frame_with_faces(self.current_frame, faces)
+    
+    def draw_frame_with_faces(self, frame: np.ndarray, faces: list):
+        """Draw frame with face detection overlays."""
+        # Create a copy for drawing
+        display_frame = frame.copy()
+        
+        # Draw bounding boxes and labels
+        for face_info in faces:
+            x, y, w, h = face_info['bbox']
+            name = face_info['name']
+            confidence = face_info.get('confidence', 0.0)
+            
+            # Choose color based on recognition status
+            if name == "Unknown":
+                color = (0, 165, 255)  # Orange for unknown
+            else:
+                color = (0, 255, 0)  # Green for recognized
+            
+            # Draw bounding box
+            cv2.rectangle(display_frame, (x, y), (x + w, y + h), color, 2)
+            
+            # Prepare label text
+            if name == "Unknown":
+                label = "Unknown"
+            else:
+                label = f"{name} ({confidence:.2f})"
+            
+            # Draw label background
+            label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+            label_y = max(y - 10, label_size[1] + 10)
+            cv2.rectangle(
+                display_frame,
+                (x, label_y - label_size[1] - 5),
+                (x + label_size[0] + 10, label_y + 5),
+                color,
+                -1
+            )
+            
+            # Draw label text
+            cv2.putText(
+                display_frame,
+                label,
+                (x + 5, label_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (255, 255, 255),
+                2
+            )
+        
+        # Convert to QPixmap and display
+        height, width, channel = display_frame.shape
+        bytes_per_line = 3 * width
+        q_image = QImage(display_frame.data, width, height, bytes_per_line, QImage.Format_RGB888).rgbSwapped()
+        pixmap = QPixmap.fromImage(q_image)
+        
+        scaled_pixmap = pixmap.scaled(
+            self.video_label.size(),
+            Qt.KeepAspectRatio,
+            Qt.SmoothTransformation
+        )
+        self.video_label.setPixmap(scaled_pixmap)
     
     def toggle_camera(self):
         if self.camera_thread and self.camera_thread.isRunning():
@@ -417,8 +583,16 @@ class MainWindow(QMainWindow):
             self.camera_thread.stop()
             self.camera_thread = None
         
+        # Stop face recognition worker
+        self.stop_face_recognition_worker()
+        self.detected_faces = []
+        self.current_frame = None
+        
         self.connect_btn.setText("Connect Camera")
-        self.record_btn.setEnabled(False)
+        self.start_recording_action.setEnabled(False)
+        self.stop_recording_action.setEnabled(False)
+        self.enable_face_recognition_action.setEnabled(False)
+        self.add_face_action.setEnabled(False)
         self.recording_indicator.setVisible(False)
         self.video_label.setText("Camera not connected")
         self.status_label.setText("Status: Disconnected")
@@ -431,37 +605,63 @@ class MainWindow(QMainWindow):
             self.ptz_window.set_ptz_controller(None)
     
     def on_frame_ready(self, frame: np.ndarray):
-        height, width, channel = frame.shape
-        bytes_per_line = 3 * width
-        q_image = QImage(frame.data, width, height, bytes_per_line, QImage.Format_RGB888).rgbSwapped()
-        pixmap = QPixmap.fromImage(q_image)
+        # Store current frame
+        self.current_frame = frame.copy()
         
-        scaled_pixmap = pixmap.scaled(
-            self.video_label.size(),
-            Qt.KeepAspectRatio,
-            Qt.SmoothTransformation
-        )
-        self.video_label.setPixmap(scaled_pixmap)
+        # Send frame to face recognition worker if enabled
+        if self.face_recognition_enabled and self.face_recognition_worker is not None:
+            self.face_recognition_worker.add_frame(frame)
+        
+        # Draw frame with face overlays if available, otherwise draw plain frame
+        if self.detected_faces and self.face_recognition_enabled:
+            self.draw_frame_with_faces(frame, self.detected_faces)
+        else:
+            # Draw plain frame without overlays
+            height, width, channel = frame.shape
+            bytes_per_line = 3 * width
+            q_image = QImage(frame.data, width, height, bytes_per_line, QImage.Format_RGB888).rgbSwapped()
+            pixmap = QPixmap.fromImage(q_image)
+            
+            scaled_pixmap = pixmap.scaled(
+                self.video_label.size(),
+                Qt.KeepAspectRatio,
+                Qt.SmoothTransformation
+            )
+            self.video_label.setPixmap(scaled_pixmap)
     
     def on_connection_status_changed(self, connected: bool):
         if connected:
             self.connect_btn.setText("Disconnect Camera")
             self.connect_btn.setEnabled(True)
-            self.record_btn.setEnabled(True)
+            self.start_recording_action.setEnabled(True)
+            self.enable_face_recognition_action.setEnabled(True)
+            self.add_face_action.setEnabled(True)
             self.status_label.setText("Status: Connected")
             self.status_label.setStyleSheet("color: #4caf50; padding: 5px;")
             self.statusBar().showMessage("Camera connected")
             self.update_timer.start(33)
             
+            # Start face recognition if enabled
+            if self.face_recognition_enabled:
+                self.start_face_recognition_worker()
+            
             self.init_ptz_controller()
         else:
             self.connect_btn.setText("Connect Camera")
             self.connect_btn.setEnabled(True)
-            self.record_btn.setEnabled(False)
+            self.start_recording_action.setEnabled(False)
+            self.stop_recording_action.setEnabled(False)
+            self.enable_face_recognition_action.setEnabled(False)
+            self.add_face_action.setEnabled(False)
             self.status_label.setText("Status: Disconnected")
             self.status_label.setStyleSheet("padding: 5px; color: #ffffff;")
             self.statusBar().showMessage("Camera disconnected")
             self.update_timer.stop()
+            
+            # Stop face recognition worker
+            self.stop_face_recognition_worker()
+            self.detected_faces = []
+            self.current_frame = None
             
             self.cleanup_ptz_controller()
             if self.ptz_window:
@@ -471,36 +671,75 @@ class MainWindow(QMainWindow):
         """Handle camera error."""
         self.connect_btn.setText("Connect Camera")
         self.connect_btn.setEnabled(True)
-        self.record_btn.setEnabled(False)
+        self.start_recording_action.setEnabled(False)
+        self.stop_recording_action.setEnabled(False)
         self.status_label.setText("Status: Error")
         self.status_label.setStyleSheet("color: #f44336; padding: 5px;")
         self.statusBar().showMessage(f"Error: {error_msg}")
         QMessageBox.critical(self, "Camera Error", f"Failed to connect to camera:\n{error_msg}")
     
-    def toggle_recording(self):
-        """Toggle recording."""
+    def start_recording(self):
+        """Start recording."""
+        if not self.camera_thread or not self.camera_thread.isRunning():
+            return
+        
+        if self.camera_thread.start_recording():
+            self.start_recording_action.setEnabled(False)
+            self.stop_recording_action.setEnabled(True)
+            self.recording_indicator.setVisible(True)
+            self.statusBar().showMessage("Recording started")
+        else:
+            QMessageBox.warning(
+                self,
+                "Recording Error",
+                "Failed to start recording. Camera may not be ready. Please wait for connection."
+            )
+    
+    def stop_recording(self):
+        """Stop recording."""
         if not self.camera_thread or not self.camera_thread.isRunning():
             return
         
         if self.camera_thread.is_recording():
-            # Stop recording
             filename = self.camera_thread.stop_recording()
-            self.record_btn.setText("Start Recording")
+            self.start_recording_action.setEnabled(True)
+            self.stop_recording_action.setEnabled(False)
             self.recording_indicator.setVisible(False)
             if filename:
                 self.statusBar().showMessage(f"Recording saved: {filename}")
-        else:
-            # Start recording
-            if self.camera_thread.start_recording():
-                self.record_btn.setText("Stop Recording")
-                self.recording_indicator.setVisible(True)
-                self.statusBar().showMessage("Recording started")
-            else:
-                QMessageBox.warning(
-                    self,
-                    "Recording Error",
-                    "Failed to start recording. Camera may not be ready. Please wait for connection."
-                )
+    
+    def show_recordings_folder(self):
+        """Open the recordings folder in the system file manager."""
+        try:
+            recordings_dir = Settings.get_recordings_dir()
+            recordings_path = Path(recordings_dir).resolve()
+            
+            # Ensure the directory exists
+            recordings_path.mkdir(parents=True, exist_ok=True)
+            
+            # Open folder based on operating system
+            system = platform.system()
+            
+            if system == "Windows":
+                # Windows: use os.startfile
+                os.startfile(str(recordings_path))
+            elif system == "Darwin":  # macOS
+                # macOS: use open command
+                subprocess.run(["open", str(recordings_path)])
+            else:  # Linux and others
+                # Linux: try xdg-open
+                subprocess.run(["xdg-open", str(recordings_path)])
+            
+            logger.info(f"Opened recordings folder: {recordings_path}")
+            self.statusBar().showMessage(f"Opened recordings folder")
+        
+        except Exception as e:
+            logger.error(f"Error opening recordings folder: {e}")
+            QMessageBox.warning(
+                self,
+                "Error",
+                f"Failed to open recordings folder:\n{str(e)}"
+            )
     
     def update_frame_display(self):
         """Update frame display (called by timer)."""
@@ -515,7 +754,8 @@ class MainWindow(QMainWindow):
             was_recording = self.camera_thread.is_recording()
             if was_recording:
                 filename = self.camera_thread.stop_recording()
-                self.record_btn.setText("Start Recording")
+                self.start_recording_action.setEnabled(True)
+                self.stop_recording_action.setEnabled(False)
                 self.recording_indicator.setVisible(False)
             
             self.camera_thread.set_rotation(rotation)
@@ -530,7 +770,8 @@ class MainWindow(QMainWindow):
     def _restart_recording_after_rotation(self, previous_filename: Optional[str]):
         if self.camera_thread and self.camera_thread.isRunning():
             if self.camera_thread.start_recording():
-                self.record_btn.setText("Stop Recording")
+                self.start_recording_action.setEnabled(False)
+                self.stop_recording_action.setEnabled(True)
                 self.recording_indicator.setVisible(True)
                 msg = f"Rotation changed. Recording restarted."
                 if previous_filename:
@@ -583,9 +824,53 @@ class MainWindow(QMainWindow):
                 self.ptz_window.raise_()
                 self.ptz_window.activateWindow()
     
+    def show_add_face_dialog(self):
+        """Show dialog to add a face to the database."""
+        if not self.camera_thread or not self.camera_thread.isRunning():
+            QMessageBox.warning(
+                self,
+                "Camera Not Connected",
+                "Please connect to camera first before adding faces."
+            )
+            return
+        
+        if self.current_frame is None:
+            QMessageBox.warning(
+                self,
+                "No Frame Available",
+                "No video frame is currently available. Please wait for the camera to connect."
+            )
+            return
+        
+        if self.face_database is None:
+            QMessageBox.warning(
+                self,
+                "Face Database Not Initialized",
+                "Face database is not initialized. Please check the configuration."
+            )
+            return
+        
+        # Show the add face dialog
+        dialog = AddFaceDialog(self.current_frame, self.face_database, self)
+        
+        # Check if user wants to capture a new frame
+        result = dialog.exec_()
+        if result == QDialog.Accepted and dialog.property("request_new_frame"):
+            # User wants to capture a new frame - wait a moment and show dialog again
+            QTimer.singleShot(500, self.show_add_face_dialog)
+        elif result == QDialog.Accepted:
+            # Face was added successfully - reload the worker if it's running
+            if self.face_recognition_worker is not None and self.face_recognition_worker.isRunning():
+                # Restart worker to reload database
+                was_enabled = self.face_recognition_enabled
+                self.stop_face_recognition_worker()
+                if was_enabled:
+                    self.start_face_recognition_worker()
+    
     def closeEvent(self, event):
         if self.camera_thread and self.camera_thread.isRunning():
             self.disconnect_camera()
+        self.stop_face_recognition_worker()
         self.cleanup_ptz_controller()
         if self.ptz_window:
             self.ptz_window.close()
